@@ -6,23 +6,22 @@
 ![license](https://img.shields.io/badge/license-MIT-blue.svg)
 
 **给 [pi coding agent](https://github.com/badlogic/pi-mono) 写的一个极简 super-agent 扩展。**
-你对话的会话不再写代码：它决定做什么、把活派出去、把过程记下来，并且只记得住你点头的那些。
 
 > **0.5.0 · 记忆层重做。** 源码约 2.5k 行，无运行时依赖，无守护进程，无数据库。
 
 ## 问题背景
 
-**问题：编码会话越用越钝。** 上下文被工具输出填满，而你同时只能盯住三到五个会话——限制并行量的是注意力，不是模型。加更多指令也没用：编排者的上下文才是瓶颈，而每条新指令都在跟任务本身抢位置。
+**问题：** 同一个会话聊上几轮，上下文很容易被工具输出撑满；同时开多个会话，你的注意力又盯不过来——通常能跟住的也就三到五个会话。真正限制并行的是注意力，不是模型。多写几条指令也没用：编排者自己的上下文才是瓶颈，而且每加一条指令，都在挤占任务本身的空间。
 
-**做法：把「决定」和「执行」拆开。** 只读的 Router 判断、派活、记账；每个 worker 在自己的会话里动手，只把摘要交回来。
+**做法：把「决定」和「执行」分开。** 只读的 Router 负责判断、派活、记账；每个 worker 在自己的会话里动手，只把摘要交回来。
 
-**效果：** 主会话始终只有一屏；每个改动都留着报告、reason 码和 run 编号，结果不对能追回是哪条任务做的。
+**效果：** 主会话里始终只有一个负责派活的 Router，实际改动全部交给 worker 完成。
 
 ## 架构设计
 
 ### 实现形式
 
-做成一个 **pi 扩展**：不做事件接入，不重写并发层，不要求再装一个 CLI 当 worker。安装两条命令，装完即用——几乎零配置。
+做成一个 **pi 扩展**：不做事件接入，不重写并发层，也不用再装一个 CLI 来当 worker。两条安装命令，装完即用——几乎零配置。
 
 ### 项目结构
 
@@ -52,16 +51,16 @@ examples/router.json
         └── 嵌套 worker    能力同上
 ```
 
-- worker 看不到 Router 的对话；Router 也看不到 worker 的过程，只收到报告。
-- 账本之所以可信，是因为记账的那个会话，没有能力去动它所报告的东西。
+- worker 看不到 Router 的对话；Router 也看不到 worker 的过程，只收到最终报告。
+- 账本之所以可信，是因为 Router 只能通过扩展提供的 `router_*` 工具记账，手上没有 `edit` / `write`，改不了 `tasks.json` 文件本身。
 
 ### 设计原则
 
-1. **编排者只读**——它要是还能改文件，你就永远说不清一个改动是谁做的。
-2. **只有摘要能跨边界**——细节是指针，不是正文。
-3. **写权限按爆炸半径分配**——会话与项目内 AI 自己写；跨项目的规则必须人批。
-4. **注入的上下文始终有界**——每轮 4096 字符 / 60 行，末尾一行 `budget:` 说明剪了什么。
-5. **不做等待**——派发即返回，报告以消息到达，没有轮询。
+1. **Router 只管派活，不动手（只读）**——Router 手上没有写文件、跑命令的工具，所以它改不了任何东西。这样每个改动是谁做的、属于哪次任务，都查得到，不会出现「不知道谁动的」。（要是 Router 也能改文件，你就永远说不清一个改动是谁做的。）
+2. **跨会话只传结论，不传过程**——worker 干完只交回一段摘要，Router 这边只留一行「详情见 `read: task/t1`」。原始日志、大段输出都留在 worker 那边，Router 的上下文不会被撑爆。细节是指针，不是正文。
+3. **AI能改哪类记忆，看改错了会连累多大范围**——只影响当前会话或当前项目的记忆，让 AI 自己写；一旦是所有项目都要遵守的规则，必须人来批准。因为前者写错顶多毁一个项目，后者写错会悄悄改掉所有项目的行为。
+4. **每轮塞进上下文的记忆有硬上限**——最多 4096 字符 / 60 行，放不下的旧内容直接剪掉，最后一行 `budget:` 写明剪了什么。上限是死规定，不会越聊越长。
+5. **发出去就不等（不做等待）**——Router 派完任务立刻返回、接着干别的，worker 的报告会自己以消息送回来，不用反复去问「好了没」，也不 sleep、不轮询。
 
 ## 机制详解
 
@@ -69,15 +68,15 @@ examples/router.json
 
 | 步骤 | 谁 | 发生什么 |
 | --- | --- | --- |
-| 1. 开任务 | Router | 一条任务 = 目标 + 边界 + 验收标准 + 交付物 + 失败怎么办。`key` 让它幂等：同一个目标重复提交不会开第二条。 |
-| 2. 派发 | Router | 调 pi-subagents 自带的 `subagent`（`router-worker`），独立会话，可选 worktree 隔离。 |
-| 3. 绑定 | 扩展 | 运行编号自动绑到任务上，记录才能指向「到底哪一次跑的」。 |
-| 4. 执行 | worker | 读、写、改、跑命令，还能再开子 worker。它看不到 Router 的对话。 |
-| 5. 报告 | worker | 每个节点一条：进展 / 受阻 / 可交付 / 失败 / 丢弃，带原因码和可选的提问。 |
-| 6. 记账 | Router | 更新账本、决定下一步；只有任务受阻或需要人决策时才打扰你。 |
-| 7. 验收 | 你 | `/router task t1` 看报告时间线，`/router audit` 看自己批准过什么。 |
+| 1. 开任务 | Router | 一条任务包含五样东西：目标、边界、验收标准、交付物、失败之后怎么办。`key` 负责幂等：同一个目标重复提交，不会开出第二条任务。 |
+| 2. 派发 | Router | 调用 pi-subagents 自带的 `subagent` 工具，派给 `router-worker`，跑在独立会话里，可选 worktree 隔离。 |
+| 3. 绑定 | 扩展 | 运行编号（runId）会自动绑到任务上，之后每条记录都能对应到「到底是哪一次跑出来的」。 |
+| 4. 执行 | worker | 读、写、改、跑命令，必要时还能再开子 worker。它看不到 Router 的对话。 |
+| 5. 报告 | worker | 每个节点一条报告：进展 / 受阻 / 可交付 / 失败 / 丢弃，带原因码，必要时附一个问题。 |
+| 6. 记账 | Router | 更新账本、决定下一步；只有任务受阻或需要你拍板时，才会来打扰你。 |
+| 7. 验收 | 你 | 用 `/router task t1` 看报告时间线，用 `/router audit` 看自己批准过什么。 |
 
-两条规则防止它越跑越乱：**只有摘要跨边界**——一条任务在主会话只占一行，细节留在 `read: task/t1` 后面；**不做等待**——派发立即返回，报告以消息到达，不轮询、不 sleep。
+两条规则防止它越跑越乱：**只有摘要跨边界**——一条任务在主会话里只占一行，细节留在 `read: task/t1` 后面；**不做等待**——派发立即返回，报告以消息形式到达，不轮询、不 sleep。
 
 ```
 你      /router new 加一个 CONTRIBUTING.md，并在 README 里链上它
@@ -91,15 +90,15 @@ Router  t1 完成 · 2 个文件 · run 4c1e · 详情见 read: task/t1
 
 | 墙 | 怎么保证 |
 | --- | --- |
-| Router 不能改代码 | `write` / `edit` / `apply*` 在工具层被拦，`bash` / `powershell` / `cp` / `mv` / `rm` 同样；查仓库用 `router_inspect`（`git-status` / `git-log` / `git-diff` / `tree`，固定 argv）代替 shell。 |
-| Router 不能给自己立规矩 | 它能写项目记忆和候选，但没有写 `global.md` 的工具，也没有 promote 命令。全局规则只能由人批准。 |
+| Router 不能改代码 | `write` / `edit` / `apply*` 在工具层被拦截；`bash` / `powershell` / `cp` / `mv` / `rm` 同样。查仓库改用 `router_inspect`（`git-status` / `git-log` / `git-diff` / `tree`，argv 固定）。 |
+| Router 不能给自己立规矩 | 它能写项目记忆和待审候选，但没有写 `global.md` 的工具，也没有 promote 命令。全局规则只能由人批准。 |
 | worker 看不到对话 | 各自独立会话，只有报告跨过边界。 |
 
-三道墙都由扩展强制，不靠提示词约定——提示词在长会话里一定会被破例，破了也没人知道。
+三道墙都由扩展强制执行，不靠提示词约定——提示词在长会话里一定会被破例，而且破了也没人知道。
 
 ### 记忆：四层 + 一个待审区
 
-| 层 | 文件 | 谁能写 | 活多久 | 进注入吗 |
+| 层 | 文件 | 谁能写 | 留多久 | 会注入吗 |
 | --- | --- | --- | --- | --- |
 | 全局 | `global.md`（home 下） | **人**（`/router promote`） | 永久 | 进，全部 |
 | 项目 | `<仓库>/.pi/memory.md` | **模型**（`router_project_note`） | 跟着仓库走 | 进，按日期取最近的 |
@@ -108,7 +107,7 @@ Router  t1 完成 · 2 个文件 · run 4c1e · 详情见 read: task/t1
 
 **分层的依据是「错了影响多大」，不是「听起来多重要」**：项目内写错只毁一个项目，所以让 AI 自己写；跨项目的规则写错会悄悄改掉所有项目的行为，所以必须人批。
 
-**项目记忆跟着仓库走**：写在 `<仓库>/.pi/memory.md`，按日期分节、每行带来源，所以 `git diff` 就是审计，review、回滚、换机器都成立。
+**项目记忆跟着仓库走**：写在 `<仓库>/.pi/memory.md`，按日期分节、每行带来源，所以 `git diff` 就是审计记录，review、回滚、换机器都成立。
 
 ```markdown
 ## 2026-11-25
@@ -120,35 +119,35 @@ Router  t1 完成 · 2 个文件 · run 4c1e · 详情见 read: task/t1
 
 ### 待审区：AI 提名，人批准
 
-`candidates.md` 里只放「换个项目也成立、且关于用户」的判断，一行一条、必须带来源：
+`candidates.md` 里只放「换个项目也成立、且关于用户」的判断，一行一条，必须带来源：
 
 ```markdown
 - [c1] 用户偏好中文提交信息。（来源 t4 / 2026-11-25）
 - [c2] 用户看结论先于过程。（来源 t9 / 2026-11-26） · 已升 2026-11-27
 ```
 
-规则只有四条：正文 ≤200 字、必须带来源、未处理最多 5 条、**待审正文永不进注入**（没批准的判断不该影响行为，只有计数会出现在 `budget:` 行里）。
+规则只有四条：正文 ≤200 字、必须带来源、未处理最多 5 条、**待审正文永不进注入**——没被批准的判断不该影响模型的行为，只有条数会计入 `budget:` 行。
 
 ### 审计：只记人做的决定
 
-`audit.jsonl` 不是操作日志，是**签名簿**：只记录「谁在什么时候给了 AI 什么权力」。
+`audit.jsonl` 不是操作日志，而是一本**签名簿**：只记录「谁在什么时候把什么权力交给了 AI」。
 
 | kind | 什么时候出现 |
 | --- | --- |
 | `promote` | 你批准一条候选，它进了 `global.md` |
 | `revoke` | 你撤回一条全局规则 |
-| `grant` | 你改了 AI 的权限（如允许它写项目记忆） |
+| `grant` | 你调整了 AI 的权限（比如允许它写项目记忆） |
 | `migrate` | 一次性迁移旧记忆 |
 
 ```jsonl
 {"n":1,"at":"2026-11-25T10:02:11Z","kind":"promote","target":"global","candidate":"c1","source":"t4 / 2026-11-25","text":"用户偏好中文提交信息。"}
 ```
 
-`n` 是自增编号，`/router revoke <n>` 用它定位。任务的开、派、改**不写审计**——那些事实在 `tasks.json` 和 git 里，混进来只会把真正重要的几行淹掉。
+`n` 是自增编号，`/router revoke <n>` 用它定位。任务的开启、派发、状态变更**不写审计**——这些事实在 `tasks.json` 和 git 里都有，混进来只会把真正重要的几行淹掉。
 
 ### 工作流水：只记形状，不当真相源
 
-`events.jsonl` 记「什么时候、哪条任务、从什么状态变成什么状态」，一行约 100 字，不存报告正文：
+`events.jsonl` 记录「什么时候、哪条任务、从什么状态变成什么状态」，一行约 100 字，不存报告正文：
 
 ```jsonl
 {"at":"09:08:45","kind":"open","taskId":"t1","project":"router-demo","session":"01a2…"}
@@ -157,11 +156,11 @@ Router  t1 完成 · 2 个文件 · run 4c1e · 详情见 read: task/t1
 {"at":"09:14:58","kind":"status","taskId":"t1","from":"running","to":"done"}
 ```
 
-它存在的理由只有一个：`tasks.json` 只有当下值，算不出「一次活多久、并行峰值多少、多少时间花在等人」——而这几个数正是「限制并行的是注意力」的唯一证据。写失败不影响任务，读的时候一律以 `tasks.json` 为准。
+它存在的理由只有一个：`tasks.json` 只保留当前值，算不出「一次任务跑了多久、并行峰值多少、有多少时间花在等人」——而这几项数字正是「限制并行的是注意力」的唯一证据。写入失败不会影响任务本身；读取时一律以 `tasks.json` 为准。
 
 ### 记忆注入：每一轮都有上界
 
-每轮开始前从磁盘重新组装（不是从对话累积，所以是有界快照）：
+每轮开始前都会从磁盘重新组装一次（不是从对话历史里累积，所以是一份有界快照）：
 
 | 层 | 预算（字符） | 装什么 |
 | --- | --- | --- |
@@ -171,7 +170,7 @@ Router  t1 完成 · 2 个文件 · run 4c1e · 详情见 read: task/t1
 | `tasks` | 1,400 | 本项目未结束任务，每条一行 |
 | **合计** | **4,096 字符 / 60 行** | 含末尾清单行 |
 
-超限时**从末层往前整层丢弃**——先任务、再会话、再项目，`global` 一定保住——最后对还留下的那层截断。每一次裁剪都看得见：
+超限时**从最后一层往前整层丢弃**——先丢任务，再丢会话，再丢项目，`global` 一定保住——然后才对还留下的那一层做截断。每一次裁剪都看得见：
 
 ```
 ## session
@@ -182,7 +181,7 @@ t1 [done] snake-html-game — … · read: task/t1
 budget: global 320/800 · project 900/1200 · session 480/600 · tasks 0/1400 · candidates 2 pending
 ```
 
-两道闸防止窗口被吃满：**先摘要化**——一条任务只占一行（key 40 / 目标 80 / 最近报告 60 / 下一步 60），细节是指针；**再封顶**——就是上面那张预算表。这个上限管的是注入的记忆块，不是整份输入；对话历史由宿主压缩，本扩展不重做一遍。
+两道闸防止窗口被吃满：**先摘要化**——一条任务只占一行（key 40 / 目标 80 / 最近报告 60 / 下一步 60 字符），细节全部留在指针后面；**再封顶**——就是上面那张预算表。这个上限管的是注入的记忆块，不是整份输入；对话历史由宿主负责压缩，本扩展不再重复做一遍。
 
 ## 快速开始
 
@@ -195,8 +194,6 @@ pi install git:github.com/ecoderman/pi-superagent-router
 cd 你的项目 && pi
 ```
 
-日常就是直接说人话，斜杠命令只是快捷方式：
-
 ```
 > 把 src/store.ts 的锁收尾理一遍，顺手把漏释放的地方修掉，测试要保持通过
 Router  t1 已开 · 已派发 · 边界：src/store.ts
@@ -206,23 +203,21 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 ```
 
 ```
-/router new 加一个 CONTRIBUTING.md 并在 README 里链接它   # 同一件事，用命令表达
-/router status                                             # 每个未结束任务一行
-/router task t1                                            # 它做了什么，以及为什么
-/router candidates                                         # 待审的全局记忆候选
+试一试快捷命令：
+/router status                                             # 显示未结束任务的状态
+/router task t1                                            # 显示它做了什么，以及为什么
+/router candidates                                         # 显示待审的全局记忆候选
 /router promote c1                                         # 批准 c1 进 global.md
 /router audit                                              # 我批准过什么
 /router revoke 3                                           # 撤回审计第 3 号那条
 ```
-
-> **先知道只读模式。** 加载了这个扩展的会话都会变成只读 Router，包括你平时写代码的那个。要关掉：`~/.pi/agent/router.json` 里写 `{"routerReadOnly": false}`，或用 `pi -ne`。
 
 ## 依赖
 
 | 依赖 | 为什么需要 |
 | --- | --- |
 | [pi](https://github.com/badlogic/pi-mono) `>= 1.5` | 宿主运行时 |
-| [pi-subagents](https://github.com/nicobailon/pi-subagents) | 提供 `subagent` 工具和 worker 运行时；没它 Router 只能记账 |
+| [pi-subagents](https://github.com/nicobailon/pi-subagents) | 提供 `subagent` 工具和 worker 运行时；没有它，Router 只能记账、派不出活 |
 | Node.js `>= 20` | 扩展由 pi 的 TypeScript 加载器加载；测试套件需要 `>= 22.6` |
 
 `router-worker` 随包发布（`"pi": { "subagents": { "agents": ["./agents"] } }`），不用手动拷贝。
@@ -232,14 +227,14 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 | 工具 | 作用 |
 | --- | --- |
 | `router_task_open` / `_update` / `_list` / `_get` | 账本：按 key 幂等、reason 码、按需取详情 |
-| `router_project_note` | 写项目记忆（仓库内，按日期分节，带来源） |
-| `router_note` | 会话记忆：焦点 + 短笔记 |
+| `router_project_note` | 写项目记忆（存在仓库内，按日期分节，带来源） |
+| `router_note` | 会话记忆：更新焦点 + 追加短笔记 |
 | `router_candidate` | 提交待审的全局记忆候选（≤200 字，必须带来源） |
 | `router_memory_read` | 读 `global` / `project` / `session` / `candidates` |
-| `router_workers` | runId、状态、会话路径、最后一条报告 |
-| `router_inspect` | `git-status` / `git-log` / `git-diff` / `tree`，固定 argv |
+| `router_workers` | 查看 runId、状态、会话路径、最后一条报告 |
+| `router_inspect` | `git-status` / `git-log` / `git-diff` / `tree`，argv 固定 |
 
-派活用 pi-subagents 自带的 `subagent` 工具——不包一层，也不重写。
+派活直接用 pi-subagents 自带的 `subagent` 工具——不额外包装一层，也不重复实现。
 
 ## 命令
 
@@ -248,14 +243,14 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 | `/router status` | 每个未结束任务一行，附 open / running / needs-human 计数 |
 | `/router tasks` | 与 `status` 相同 |
 | `/router task <id>` | 单个任务的完整报告时间线 |
-| `/router digest` | 这一轮实际注入系统提示的那一段——模型真正看到的 |
+| `/router digest` | 本轮实际注入系统提示的那一段——模型真正看到的 |
 | `/router memory [scope] [query]` | 读 `global` / `project` / `session` / `candidates`；`query` 按行过滤 |
 | `/router candidates` | 待审候选列表（带 `[cN]` 编号） |
-| `/router promote <cN>` | 批准候选进 `global.md`，并记一行审计 |
+| `/router promote <cN>` | 批准候选进 `global.md`，同时记一行审计 |
 | `/router revoke <n>` | 撤回审计第 `n` 号那条全局规则 |
 | `/router audit` | 审计视图（编号倒序，只含人的决定） |
 | `/router session` | 当前会话的焦点与最近笔记 |
-| `/router new <目标>` | 开任务并派发（就是"说目标"的命令形式） |
+| `/router new <目标>` | 开任务并派发（也就是"说目标"的命令写法） |
 | `/router spawn <id>` | 派发一个已开但没派出去的 queued 任务 |
 
 ## 配置
@@ -264,10 +259,10 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 
 | 字段 | 默认 | 含义 |
 | --- | --- | --- |
-| `scope` | `"global"` | 共用一个 home，或设 `project` 用 `<cwd>/.pi/router` |
+| `scope` | `"global"` | 所有项目共用一个 home；设为 `project` 时改用 `<cwd>/.pi/router` |
 | `home` | `~/.pi/agent/router` | 存储根目录（`PI_ROUTER_HOME` 可覆盖） |
 | `routerReadOnly` | `true` | 移除并拦截 `write` / `edit` / `bash` |
-| `workerModel` | `null` | 仅作提示；本扩展自己不派 worker |
+| `workerModel` | `null` | 只作为提示文案；本扩展自己不派 worker |
 | `maxOpenShown` | `20` | digest 里显示几行任务 |
 
 ## 状态存在哪
@@ -279,25 +274,25 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 | `global.md` | 全局规则 | 人（promote） |
 | `candidates.md` | 待审候选 | 模型 |
 | `audit.jsonl` | 人的批准与撤销 | 人 |
-| `sessions/<id>.json` | 会话草稿 | 模型，7 天清 |
+| `sessions/<id>.json` | 会话草稿 | 模型，7 天清理 |
 | `<仓库>/.pi/memory.md` | 项目记忆 | 模型 |
 
 `scope: "project"` 时，前六项整体搬进 `<cwd>/.pi/router`；项目记忆永远在仓库里。
 
 ## 局限
 
-- **不是沙箱。** worker 用你的权限执行，不弹审批；多个 worker 改同一仓库记得开 `worktree: true`。
+- **不是沙箱。** worker 用你的用户权限执行，不弹审批；多个 worker 改同一个仓库记得开 `worktree: true`。
 - **不是自主编码器。** 它只把你给的目标派下去，不替你规划项目。
 - **不是工作流引擎。** 并行、重试、worktree、mission 都是 pi-subagents 的活。
 - **不是事件驱动的。** 它听的是你，不是 GitHub、飞书或 CI。
 - **候选不能自动生效。** 全局规则必须人批；这是设计约束，不是待办。
-- **报告不能翻页。** 详情最多回最近 20 条；更早的还在账本里，但没有工具取。
-- **还没做报告归档。** 账本只增不减；阈值是 `tasks.json` 超过 5 MB 或加载超过 200 ms 时再拆。
+- **报告不能翻页。** 详情最多回最近 20 条；更早的还在账本里，但没有工具能取。
+- **还没做报告归档。** 账本只增不减；等 `tasks.json` 超过 5 MB 或加载超过 200 ms 时再拆。
 - **还不稳定。** 0.x 阶段，工具接口可能在次版本间变化。
 
 ## 测试
 
-78 个单元测试，`tsc --noEmit` 干净。CI：Node 22/24 跑测试，Node 20 做类型检查。用 `pi install` 在干净项目实测：10 个 `router_*` 工具、无 `write`、能从包里发现 `router-worker`，一次真实派活产出文件并自动绑定 runId。
+78 个单元测试，`tsc --noEmit` 无报错。CI：Node 22/24 跑测试，Node 20 做类型检查。另外在干净项目里用 `pi install` 实测过：10 个 `router_*` 工具、无 `write`、能从包内发现 `router-worker`，一次真实派活能产出文件并自动绑定 runId。
 
 ## 致谢
 

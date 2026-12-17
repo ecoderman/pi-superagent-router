@@ -6,23 +6,22 @@
 ![license](https://img.shields.io/badge/license-MIT-blue.svg)
 
 **A minimal super-agent extension for the [pi coding agent](https://github.com/badlogic/pi-mono).**
-The session you talk to stops writing code: it decides what to do, hands the work to workers, keeps the ledger, and remembers only what you approve.
 
 > **0.5.0 · memory layer rebuilt.** ~2.5k lines of source, no runtime dependencies, no daemon, no database.
 
 ## The problem
 
-**A coding session goes blunt.** Its context fills with tool output, and you can only keep three to five sessions in view — so attention, not the model, caps how much runs at once. More instructions do not fix it: the orchestrator's context is the bottleneck, and every added instruction competes with the task itself.
+**The problem.** After a few turns in one session, the context fills up easily with tool output; and with several sessions running in parallel, your attention cannot keep up — three to five is about what you can track at once. What caps parallelism is attention, not the model. More instructions do not help either: the orchestrator's own context is the bottleneck, and every added instruction crowds out the task itself.
 
 **Split deciding from doing.** A read-only Router judges, dispatches and keeps the ledger; each worker does the work in its own session and reports back a summary.
 
-**The effect.** Your session stays one screen long, every change keeps its report, reason code and run id, and a wrong result can be traced back to the task that produced it.
+**The effect.** The main session always stays a single Router that only dispatches; every actual change is made by a worker.
 
 ## Architecture
 
 ### How it ships
 
-A **pi extension**: no event intake, no rebuilt concurrency layer, no second CLI to wire in. Install is two commands and it works immediately — almost zero configuration.
+A **pi extension**: no event intake, no rebuilt concurrency layer, no second CLI to wire in as a worker. Two install commands, then it just works — almost zero configuration.
 
 ### Project layout
 
@@ -52,16 +51,16 @@ you
         └── nested worker       same capabilities
 ```
 
-- A worker never sees the Router's conversation; the Router never sees a worker's transcript, only its reports.
-- The ledger is trustworthy because the session keeping the books cannot touch what it reports on.
+- A worker never sees the Router's conversation; the Router never sees a worker's process, only the final report.
+- The ledger is trustworthy because the Router can only record through the extension's `router_*` tools — it has no `edit` / `write`, so it cannot touch the `tasks.json` file itself.
 
 ### Design principles
 
-1. **The orchestrator is read-only** — otherwise you can never say who made a change.
-2. **Only summaries cross the boundary** — detail is a pointer, not a payload.
-3. **Write rights follow blast radius** — the model writes what is scoped to one session or one repo; cross-project rules need a human.
-4. **The injected context is bounded** — 4096 characters / 60 lines per turn, with a `budget:` line saying what was cut.
-5. **Nothing waits** — dispatch returns, reports arrive as messages, no polling.
+1. **The Router dispatches, it does not touch code (read-only)** — it has no tools for writing files or running commands, so it cannot change anything. That way every change can be traced to the task that made it, and there is never an "unknown edit". (If the Router could also edit files, you could never say who made a change.)
+2. **Cross-session passes conclusions, not process** — a worker returns only a summary; the Router keeps a single line: "detail in `read: task/t1`". Raw logs and long output stay with the worker, so the Router's context is never flooded. Detail is a pointer, not a payload.
+3. **What the AI may write depends on the blast radius** — memory scoped to one session or one repo is written by the AI itself; any rule that every project must follow needs human approval. Getting the former wrong ruins one project; getting the latter wrong silently changes behaviour everywhere.
+4. **Injected memory has a hard cap every turn** — at most 4096 characters / 60 lines; older content that does not fit is cut outright, and the last line `budget:` says what was dropped. The cap is fixed, so the block never grows turn after turn.
+5. **Dispatch does not wait** — the Router returns immediately and moves on; worker reports arrive on their own as messages, with no repeated "is it done?", no sleeping and no polling.
 
 ## How it works
 
@@ -69,15 +68,15 @@ you
 
 | Step | Who | What happens |
 | --- | --- | --- |
-| 1. open | Router | A task is a goal, a boundary, an acceptance check, the deliverables, and what to do on failure. The `key` makes it idempotent: resubmitting the same goal never opens a second task. |
-| 2. dispatch | Router | `subagent({ agent: "router-worker", task, cwd, worktree })` — pi-subagents' own tool, with its own session. |
-| 3. bind | extension | The `runId` is bound to the task automatically, so the record points at the run that did the work. |
-| 4. work | worker | Reads, writes, edits, runs commands, may spawn nested workers. It cannot see the Router's conversation. |
-| 5. report | worker | One report per checkpoint: `progress` / `blocked` / `ready` / `failed` / `dropped`, plus an optional reason code and question. |
-| 6. record | Router | Updates the ledger, decides the next step, and only interrupts you when the task is blocked or needs a decision. |
+| 1. open | Router | A task carries five things: goal, boundary, acceptance check, deliverables, and what to do on failure. `key` makes it idempotent: resubmitting the same goal never opens a second task. |
+| 2. dispatch | Router | Calls pi-subagents' own `subagent` tool with `router-worker`, in its own session, optionally isolated by worktree. |
+| 3. bind | extension | The `runId` is bound to the task automatically, so every record points at the run that actually did the work. |
+| 4. work | worker | Reads, writes, edits, runs commands, and may spawn nested workers when needed. It cannot see the Router's conversation. |
+| 5. report | worker | One report per checkpoint: `progress` / `blocked` / `ready` / `failed` / `dropped`, plus a reason code and, when needed, a question. |
+| 6. record | Router | Updates the ledger and decides the next step; it only interrupts you when a task is blocked or needs your call. |
 | 7. verify | you | `/router task t1` shows the report timeline; `/router audit` shows what you approved. |
 
-Two rules keep this from degrading. **Only summaries cross**: a task occupies one line, detail sits behind `read: task/t1`. **Nothing waits**: dispatch returns immediately, reports arrive as messages, no polling and no sleeping.
+Two rules keep this from degrading. **Only summaries cross**: a task occupies one line in the main session, detail sits behind `read: task/t1`. **Nothing waits**: dispatch returns immediately, reports arrive as messages, no polling and no sleeping.
 
 ```
 you     tidy up the locking in src/store.ts, fix any path that forgets to release, keep the tests green
@@ -91,9 +90,11 @@ Router  t1 done · 1 file · run 4c1e · detail: read: task/t1
 
 | Wall | How it is enforced |
 | --- | --- |
-| The Router cannot change code | `write` / `edit` / `apply*` are blocked at the tool layer; so are `bash`, `powershell`, `cp`, `mv`, `rm`. `router_inspect` (`git-status` / `git-log` / `git-diff` / `tree`, fixed argv) replaces the shell. |
-| The Router cannot write its own rules | It can write project memory and candidates, but has no tool for `global.md` and no promote command. Cross-project rules only enter through a human. |
-| Workers cannot see the conversation | Separate sessions. Only the report crosses the boundary. |
+| The Router cannot change code | `write` / `edit` / `apply*` are blocked at the tool layer; `bash`, `powershell`, `cp`, `mv`, `rm` likewise. Repository inspection moves to `router_inspect` (`git-status` / `git-log` / `git-diff` / `tree`, fixed argv). |
+| The Router cannot write its own rules | It can write project memory and review candidates, but has no tool for `global.md` and no promote command. Global rules only come from a human. |
+| Workers cannot see the conversation | Separate sessions; only the report crosses the boundary. |
+
+All three walls are enforced by the extension, not by prompt convention — a prompt will eventually be bent in a long session, and nobody will know.
 
 ### Memory: four layers plus a review queue
 
@@ -125,24 +126,24 @@ Injection takes **newest sections first** until the 1,200-character project budg
 - [c2] User wants the conclusion before the process. (source t9 / 2026-11-26) · promoted 2026-11-27
 ```
 
-Four rules: text ≤200 chars, a source is mandatory, at most 5 open candidates, and **candidate text is never injected** — an unapproved judgement must not change behaviour. Only the count appears, on the `budget:` line.
+Four rules: text ≤200 chars, a source is mandatory, at most 5 open candidates, and **candidate text is never injected** — an unapproved judgement must not change the model's behaviour; only the count appears, on the `budget:` line.
 
 ### Audit: only human decisions
 
-`audit.jsonl` is not an operations log; it is a **signature book** — who gave the AI which power, and when.
+`audit.jsonl` is not an operations log; it is a **signature book** — who handed the AI which power, and when.
 
 | kind | When it appears |
 | --- | --- |
 | `promote` | you approved a candidate into `global.md` |
 | `revoke` | you withdrew a global rule |
-| `grant` | you changed what the AI may write (e.g. project memory) |
+| `grant` | you changed the AI's permissions (e.g. allowed it to write project memory) |
 | `migrate` | one-off migration of old memory |
 
 ```jsonl
 {"n":1,"at":"2026-11-25T10:02:11Z","kind":"promote","target":"global","candidate":"c1","source":"t4 / 2026-11-25","text":"User prefers commit messages in Chinese."}
 ```
 
-`n` is a monotonically increasing number; `/router revoke <n>` uses it. Opening, dispatching and updating tasks are **not** audited — those facts live in `tasks.json` and git, and putting them here only drowns the handful of lines that matter.
+`n` is a monotonically increasing number; `/router revoke <n>` uses it. Opening, dispatching and status changes are **not** audited — those facts already live in `tasks.json` and git, and mixing them in would only drown the few lines that matter.
 
 ### Work events: shape only, never the source of truth
 
@@ -155,11 +156,11 @@ Four rules: text ≤200 chars, a source is mandatory, at most 5 open candidates,
 {"at":"09:14:58","kind":"status","taskId":"t1","from":"running","to":"done"}
 ```
 
-It exists for one reason: `tasks.json` holds only current values, so it cannot answer "how long did this take, what was the peak parallelism, how much time went into waiting" — and those are the only evidence that attention, not the model, is the limit. Writes are best-effort; reads always trust `tasks.json`.
+It exists for one reason: `tasks.json` holds only current values, so it cannot answer "how long did a task run, what was the peak parallelism, how much time went into waiting" — and those numbers are the only evidence that attention, not the model, is the limit. A failed write never affects the task; reads always trust `tasks.json`.
 
 ### Memory injection: bounded every turn
 
-Before each turn the extension assembles the block from disk (not from the conversation, so it is a bounded snapshot rather than an accumulation):
+Before each turn the extension reassembles the block from disk (not accumulated from the conversation history, so it is a bounded snapshot):
 
 | Layer | Budget (chars) | What it carries |
 | --- | --- | --- |
@@ -169,7 +170,7 @@ Before each turn the extension assembles the block from disk (not from the conve
 | tasks | 1,400 | open tasks for this repo, one line each |
 | **total** | **4,096 chars / 60 lines** | manifest line included |
 
-When it overflows, whole layers are dropped **from the end backwards** — tasks, then session, then project, with `global` always surviving — and the last surviving layer is truncated. Every cut is visible:
+When it overflows, whole layers are dropped **from the last one backwards** — tasks first, then session, then project, with `global` always kept — and only then is the last surviving layer truncated. Every cut is visible:
 
 ```
 ## session
@@ -180,7 +181,7 @@ t1 [done] snake-html-game — … · read: task/t1
 budget: global 320/800 · project 900/1200 · session 480/600 · tasks 0/1400 · candidates 2 pending
 ```
 
-Two gates keep the window from filling up. **Summarise first**: a task is one line (key 40 / goal 80 / last report 60 / next 60), detail is a pointer. **Cap second**: the budgets above. The cap covers the injected memory block, not the whole input — the conversation history is the host's to compact, and this extension does not reimplement it.
+Two gates keep the window from filling up. **Summarise first**: a task takes one line (key 40 / goal 80 / last report 60 / next 60 characters), with all detail behind pointers. **Cap second**: the budgets above. The cap covers the injected memory block, not the whole input — the conversation history is the host's to compact, and this extension does not reimplement it.
 
 ## Quick start
 
@@ -205,7 +206,7 @@ Router  t1 done · 1 file · run 4c1e · detail: read: task/t1
 
 ```
 /router new add a CONTRIBUTING.md and link it from the README   # same thing, as a command
-/router status                                                   # one line per open task
+/router status                                                   # status of unfinished tasks
 /router task t1                                                  # what it did, and why
 /router candidates                                               # candidates awaiting review
 /router promote c1                                               # approve c1 into global.md
@@ -220,7 +221,7 @@ Router  t1 done · 1 file · run 4c1e · detail: read: task/t1
 | Requirement | Why |
 | --- | --- |
 | [pi](https://github.com/badlogic/pi-mono) `>= 1.5` | host runtime |
-| [pi-subagents](https://github.com/nicobailon/pi-subagents) | the `subagent` tool and worker runtime; without it the Router can only keep books |
+| [pi-subagents](https://github.com/nicobailon/pi-subagents) | the `subagent` tool and worker runtime; without it the Router can keep books but cannot dispatch |
 | Node.js `>= 20` | pi loads the extension as TypeScript; the test suite needs `>= 22.6` |
 
 `router-worker` ships in the package (`"pi": { "subagents": { "agents": ["./agents"] } }`), no manual copy.
@@ -231,8 +232,8 @@ Router  t1 done · 1 file · run 4c1e · detail: read: task/t1
 | --- | --- |
 | `router_task_open` / `_update` / `_list` / `_get` | ledger: idempotent by key, reason codes, detail on demand |
 | `router_project_note` | write project memory (in-repo, date section, with source) |
-| `router_note` | session memory: focus + short notes |
-| `router_candidate` | nominate a cross-project memory candidate (≤200 chars, source required) |
+| `router_note` | session memory: update focus + append short notes |
+| `router_candidate` | nominate a global memory candidate awaiting review (≤200 chars, source required) |
 | `router_memory_read` | read `global` / `project` / `session` / `candidates` |
 | `router_workers` | runId, state, session path, last report |
 | `router_inspect` | `git-status` / `git-log` / `git-diff` / `tree`, fixed argv |
@@ -262,10 +263,10 @@ Dispatching uses pi-subagents' own `subagent` tool — not wrapped, not reimplem
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `scope` | `"global"` | one shared home, or `project` for `<cwd>/.pi/router` |
+| `scope` | `"global"` | one shared home for all projects, or `project` for `<cwd>/.pi/router` |
 | `home` | `~/.pi/agent/router` | storage root (`PI_ROUTER_HOME` overrides) |
 | `routerReadOnly` | `true` | remove and block `write` / `edit` / `bash` |
-| `workerModel` | `null` | hint only; this extension never dispatches workers |
+| `workerModel` | `null` | hint text only; this extension never dispatches workers itself |
 | `maxOpenShown` | `20` | task rows shown in the digest |
 
 ## Where state lives
@@ -284,18 +285,18 @@ With `scope: "project"` the first six move into `<cwd>/.pi/router`; project memo
 
 ## Limitations
 
-- **Not a sandbox.** Workers run with your permissions, no approval prompt. Use `worktree: true` when several touch one repo.
+- **Not a sandbox.** Workers run with your user permissions and no approval prompt; use `worktree: true` when several touch the same repo.
 - **Not an autonomous coder.** It dispatches the goals you give it; it does not plan your project.
 - **Not a workflow engine.** Parallelism, retries, worktrees and missions are pi-subagents' job.
 - **Not event-driven.** It listens to you, not to GitHub, Feishu or CI.
 - **Candidates never self-activate.** Global rules require a human; that is a design constraint, not a backlog item.
-- **No history paging.** Detail is the last 20 reports per task; earlier ones stay in the ledger but have no tool to page them.
-- **No report archiving yet.** The ledger only grows; the threshold for splitting it is 5 MB or 200 ms load time.
+- **No history paging.** Detail is the last 20 reports per task; earlier reports stay in the ledger but no tool can retrieve them.
+- **No report archiving yet.** The ledger only grows; split it once `tasks.json` passes 5 MB or a 200 ms load time.
 - **Not stable.** `0.x`: the tool surface may change between minor versions.
 
 ## Tests
 
-78 unit tests, `tsc --noEmit` clean. CI: suite on Node 22/24, typecheck on Node 20. Verified with `pi install` in a clean project: ten `router_*` tools, no `write`, `router-worker` discovered, one real dispatch produced a file with an auto-bound runId.
+78 unit tests, `tsc --noEmit` clean. CI: suite on Node 22/24, typecheck on Node 20. Also verified with `pi install` in a clean project: ten `router_*` tools, no `write`, `router-worker` discovered from the package, and one real dispatch that produced a file with an auto-bound runId.
 
 ## Credits
 
