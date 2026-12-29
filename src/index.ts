@@ -1027,10 +1027,22 @@ export default function piRouter(pi: ExtensionAPI): void {
             "用 subagent({ agent: \"router-worker\", task, cwd }) 派发，不要手写 runId 或状态，扩展会自动记。",
         );
       } else {
-        ctx.ui.notify(
-          "router: 支持 status | tasks | task <id> | memory [scope] [query] | candidates | audit | digest | new <目标> | spawn <id> | promote <cN> | revoke <n> | session",
-          "error",
-        );
+        // 未知子命令：把用法同时放进 widget（会留在面板上），避免只弹一个转瞬即逝的 toast。
+        ctx.ui.setWidget("router", [
+          `router: 未知子命令「${input}」`,
+          "",
+          "可用：",
+          "  status                       未结束任务",
+          "  task <id>                    单个任务的报告时间线",
+          "  memory [scope] [query]       global / project / session / candidates",
+          "  candidates                   待审候选（[cN]）",
+          "  promote <cN>                 批准候先进 global.md",
+          "  revoke <n>                   按审计编号撤回",
+          "  audit                        我批准过什么",
+          "  digest                       这一轮注入给模型的内容",
+          "  new <目标> / spawn <id>      开任务 / 派发排队任务",
+          "  session                      本次会话的焦点与笔记",
+        ]);
         return;
       }
 
