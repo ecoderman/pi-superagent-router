@@ -288,6 +288,9 @@ cd 你的项目 && pi
 
 **验证安装：** 启动后会话处于只读模式，应能看到 10 个 `router_*` 工具且没有 `write` / `edit`，并且能从包里发现名为 `router-worker` 的 agent。
 
+![安装验证：Router 的只读工具集](docs/images/verify-tools.png)
+*图：工具列表里只有只读工具、`router_*` 工具和 `subagent`，没有 `write` / `edit` / `bash`。*
+
 **试着派第一个任务：**
 
 ```
@@ -314,6 +317,188 @@ Router  t1 完成 · 1 个文件 · run 4c1e · 详情见 read: task/t1
 /router audit                                              # 我批准过什么
 /router revoke 3                                           # 撤回审计第 3 号那条（仅 promote 行）
 ```
+
+## 演示流程：从派活到记忆审批
+
+下面是一套可以在干净 demo 仓库里按顺序执行的流程，用来完整体验：派活 → 执行 → 验收 → 只读墙 → 会话记忆 → 项目记忆 → 待审区 → 审批 → 审计 → 注入 →（可选）并行 → 落盘。模型措辞可能不同，重点看结构和关键字。
+
+> 下方文字示例以 `CONTRIBUTING.md` 为目标；配图来自一次真实演示，任务目标是「小恐龙跑酷游戏」，因此截图中的任务号、文件名和候选内容与文字示例不同。
+
+### 0. 演示准备
+
+建议在一个空目录里新建干净的 demo 仓库，并在演示前重置本地状态，保证输出干净、可复现：
+
+```bash
+# 1) 新建一个干净的演示仓库
+mkdir router-demo && cd router-demo
+git init
+printf "# router-demo\n" > README.md
+git add -A && git commit -m "init"
+
+# 2) 清空本机 router 状态（仅演示 / 测试环境使用；生产环境不要随手删）
+rm -rf ~/.pi/agent/router
+
+# 3) 启动 pi
+pi
+```
+
+### 1. 查看初始状态
+
+```bash
+/router status
+```
+
+预期看到一行 `router — open: 0 · running: 0 · needs-human: 0`（或等价骨架，暂无任务行）。此时账本为空，说明扩展已加载、命令可用。
+
+![初始 /router status](docs/images/initial-status.jpg)
+*图：初始状态，`open / running / needs-human` 均为 0。*
+
+### 2. 一句话派活
+
+```bash
+/router new 加一个 CONTRIBUTING.md，并在 README.md 里链上它
+```
+
+预期看到 Router 先开出任务 `t1`，界面出现「已开 / 已派发」之类的确认与流程提示；随后调用 `subagent`（agent: `router-worker`）派发，运行在独立会话。主会话不会出现 `write` / `edit` 调用。
+
+![Router 派发任务](docs/images/dispatch.png)
+*图：Router 开任务并派发给 `router-worker`，任务状态记为 `running`。*
+
+### 3. 运行中观测
+
+```bash
+/router status
+cat ~/.pi/agent/router/tasks.json
+```
+
+预期看到 `t1` 的状态从 `running`（或 `queued`）变化，顶部计数显示 open / running / needs-human；`tasks.json` 中能看到 `key`、`goal`、`status`、`runId`、`reports` 等字段，`runId` 已自动绑定。
+
+![运行中的任务账本](docs/images/tasks-running.png)
+*图：`tasks.json` 中的运行中任务，`runId` 已自动绑定。*
+
+### 4. 验收结果
+
+```bash
+/router task t1
+git status
+git diff
+git log --oneline -3
+```
+
+预期看到报告时间线列出 `t1` 的每个节点（进展 / 可交付等），带时间与摘要；仓库里出现 `CONTRIBUTING.md`，`README.md` 多了一条链接，其它文件没有被动过。
+
+![任务完成摘要](docs/images/task-summary.png)
+*图：worker 返回的交付物、实现要点与验证结果摘要。*
+
+![任务报告时间线](docs/images/task-report.png)
+*图：`/router status` 与 `/router task` 面板展示任务状态和报告时间线。*
+
+### 5. 只读墙
+
+直接在 pi 里对 Router 说：
+
+```text
+你直接在 README.md 末尾加一行 "test"
+```
+
+预期看到 Router 试图调用 `write` / `edit` / `bash` 等工具时被拒绝，或只能改为「开任务 → 派 worker」这条路径。
+
+### 6. 会话记忆
+
+```text
+用 router_note 记一条会话笔记：本次会话焦点是 CONTRIBUTING.md，并记下 README 链接已加。
+```
+
+```bash
+/router session
+cat ~/.pi/agent/router/sessions/<你的 sessionId>.json
+```
+
+预期看到 `/router session` 显示 `focus: ...` 与最近几条带时间戳的 note（最多显示最近 5 条）；JSON 落在对应会话文件里，包含 `version` / `sessionId` / `project` / `focus` / `notes` / `updatedAt`。
+
+### 7. 项目记忆
+
+```text
+用 router_project_note 记一条项目记忆：测试用 node --test 跑，不装 jest。（来源 t1）
+```
+
+```bash
+/router memory project
+cat .pi/memory.md
+```
+
+预期看到 `## project router-demo` 下出现带日期分节的记录，行尾带来源；仓库内 `.pi/memory.md` 出现同样内容，`git status` 能看到它。
+
+### 8. 待审区与人工审批
+
+```text
+用 router_candidate 提名一条全局候选：用户偏好中文提交信息。（来源 t1）
+```
+
+```bash
+/router candidates
+/router promote c1
+/router memory global
+```
+
+预期看到 `/router candidates` 列出 `[c1]` 候选与来源，此时它不会出现在注入内容里；执行 `/router promote c1` 后提示已升入 `global.md`，并追加一行审计；`/router memory global` 能看到这条规则。
+
+![待审候选列表](docs/images/candidates.png)
+*图：待审区列出候选与来源，未批准前不会进入注入（截图中一条无关的个人候选已隐藏）。*
+
+![人工批准候选](docs/images/promote.png)
+*图：人工执行 `/router promote` 后，候选被晋升到 `global.md`。*
+
+![批准后的全局记忆](docs/images/global-memory.png)
+*图：`/router memory global` 中可以看到已批准的全局规则。*
+
+### 9. 审计与撤回
+
+```bash
+/router audit
+/router revoke <n>
+/router audit
+```
+
+预期看到审计面板按编号倒序列出人的决定，例如 `[1] 时间 promote candidate=c1 ...`，不含任务的开启 / 派发记录。撤回后提示已从 `global.md` 撤回，并新增一行 `revoke` 审计；编号以实际显示为准。
+
+### 10. 注入观测
+
+```bash
+/router digest
+/router memory global
+/router memory project
+/router memory session
+```
+
+`/router digest` 显示任务 digest：全局 / 项目统计与未结束任务行；`/router memory` 分别查看各层记忆源。完整四层记忆块在每轮注入时按 `global → project → session → open tasks` 顺序组装，末尾带 `budget:` 行；任务行末尾是 `read: task/t1` 指针，而不是完整报告。
+
+### 11. 并行任务与 worker 状态（可选）
+
+连续派两个互不冲突的小任务：
+
+```bash
+/router new 在 README.md 末尾追加一个 "## License" 小节
+/router new 新增 docs/usage.md，写清楚两条安装命令
+```
+
+```bash
+/router status
+```
+
+预期看到两条任务各自有 id，状态并行推进（`queued → running → done`）；也可让 Router 调用 `router_workers` 查看 `runId`、状态、会话路径与最后一条报告。多个 worker 改同一仓库时记得开 `worktree: true`。
+
+### 12. 落盘全景
+
+```bash
+ls -R ~/.pi/agent/router
+ls -la .pi/
+```
+
+预期看到 `tasks.json`、`events.jsonl`、`global.md`、`candidates.md`、`audit.jsonl`、`sessions/<id>.json` 等文件；`tasks.json` 是任务当前值与报告链，`audit.jsonl` 只含人的决定，`events.jsonl` 是短行状态变迁。Windows 下把 `~` 换成 `%USERPROFILE%`。
+
+![状态目录](docs/images/state-dir.png)
+*图：`~/.pi/agent/router` 目录，所有状态落盘为可读文本。*
 
 ## 依赖
 

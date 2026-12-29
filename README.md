@@ -288,6 +288,9 @@ cd your-project && pi
 
 **Verify:** the session is now read-only; you should see 10 `router_*` tools and no `write` / `edit`, and the `router-worker` agent should be discoverable from the package.
 
+![Verification: the Router's read-only tool set](docs/images/verify-tools.png)
+*The tool list contains only read-only tools, `router_*` tools and `subagent` — no `write` / `edit` / `bash`.*
+
 **Dispatch your first task:**
 
 ```
@@ -314,6 +317,188 @@ Or use the command form:
 /router audit                                              # what I approved
 /router revoke 3                                           # withdraw audit line 3 (promote lines only)
 ```
+
+## Demo walkthrough: from dispatch to memory approval
+
+This is a step-by-step walkthrough on a clean demo repository, covering: dispatch → execute → verify → read-only wall → session memory → project memory → review queue → approval → audit → injection → (optional) parallel tasks → on-disk state. Model wording may vary; focus on the structure and key outputs.
+
+> The text examples below use `CONTRIBUTING.md` as the goal; the screenshots come from a real demo whose goal was a "dino runner" browser game, so task ids, filenames and candidate text differ from the text examples.
+
+### 0. Demo setup
+
+Create a clean demo repository in an empty directory and reset local state before recording or testing so the output is clean and reproducible:
+
+```bash
+# 1) Create a clean demo repository
+mkdir router-demo && cd router-demo
+git init
+printf "# router-demo\n" > README.md
+git add -A && git commit -m "init"
+
+# 2) Clear local router state (demo / test environments only; do not delete in production)
+rm -rf ~/.pi/agent/router
+
+# 3) Start pi
+pi
+```
+
+### 1. Check the initial state
+
+```bash
+/router status
+```
+
+You should see a line like `router — open: 0 · running: 0 · needs-human: 0` (or an equivalent skeleton with no task rows). The ledger is empty, which confirms the extension loaded and the command works.
+
+![Initial /router status](docs/images/initial-status.jpg)
+*Initial state: `open / running / needs-human` are all 0.*
+
+### 2. Dispatch with one sentence
+
+```bash
+/router new add a CONTRIBUTING.md and link it from README.md
+```
+
+The Router opens task `t1` and shows an opened / dispatched confirmation; it then calls `subagent` (agent: `router-worker`) to run the work in a separate session. No `write` / `edit` call appears in the main session.
+
+![Router dispatching a task](docs/images/dispatch.png)
+*The Router opens a task and dispatches it to `router-worker`; the task is marked `running`.*
+
+### 3. Observe it while running
+
+```bash
+/router status
+cat ~/.pi/agent/router/tasks.json
+```
+
+`t1` moves through `running` (or `queued`), and the top counts show open / running / needs-human. In `tasks.json` you can see `key`, `goal`, `status`, `runId`, `reports`, etc.; `runId` is already bound automatically.
+
+![Running task in the ledger](docs/images/tasks-running.png)
+*A running task in `tasks.json` with its `runId` already auto-bound.*
+
+### 4. Verify the result
+
+```bash
+/router task t1
+git status
+git diff
+git log --oneline -3
+```
+
+The report timeline lists each checkpoint for `t1` (progress / ready, etc.) with timestamps and summaries. The repository now contains `CONTRIBUTING.md`, `README.md` has a new link, and no other file was touched.
+
+![Task completion summary](docs/images/task-summary.png)
+*The worker's summary of deliverables, implementation notes and verification results.*
+
+![Task report timeline](docs/images/task-report.png)
+*`/router status` and `/router task` panels showing task state and the report timeline.*
+
+### 5. The read-only wall
+
+Say this directly to the Router in pi:
+
+```text
+Append a line "test" to README.md yourself
+```
+
+The Router's attempt to call `write` / `edit` / `bash` is rejected, or it can only fall back to "open a task → dispatch a worker".
+
+### 6. Session memory
+
+```text
+Use router_note to record a session note: this session's focus is CONTRIBUTING.md, and the README link has been added.
+```
+
+```bash
+/router session
+cat ~/.pi/agent/router/sessions/<your-sessionId>.json
+```
+
+`/router session` shows `focus: ...` and the latest timestamped notes (at most the latest 5). The JSON lives in the session file and contains `version` / `sessionId` / `project` / `focus` / `notes` / `updatedAt`.
+
+### 7. Project memory
+
+```text
+Use router_project_note to record: tests run with node --test, no jest. (source t1)
+```
+
+```bash
+/router memory project
+cat .pi/memory.md
+```
+
+Under `## project router-demo` you should see a date-sectioned entry with a source at the end. The same content appears in the repository's `.pi/memory.md`, and `git status` shows it.
+
+### 8. Review queue and human approval
+
+```text
+Use router_candidate to nominate a global candidate: the user prefers commit messages in Chinese. (source t1)
+```
+
+```bash
+/router candidates
+/router promote c1
+/router memory global
+```
+
+`/router candidates` lists `[c1]` with its source, and it does not appear in the injected context yet. After `/router promote c1`, the candidate is promoted into `global.md` and one audit line is appended; `/router memory global` shows the rule.
+
+![Review queue](docs/images/candidates.png)
+*The review queue lists candidates with sources; unapproved candidates never enter the injected context (one unrelated personal candidate is hidden in this screenshot).*
+
+![Approving a candidate](docs/images/promote.png)
+*After a human runs `/router promote`, the candidate is promoted into `global.md`.*
+
+![Approved global memory](docs/images/global-memory.png)
+*`/router memory global` shows the approved global rule.*
+
+### 9. Audit and revoke
+
+```bash
+/router audit
+/router revoke <n>
+/router audit
+```
+
+The audit panel lists human decisions newest first, for example `[1] time promote candidate=c1 ...`, and does not include task open / dispatch events. After revoking, the rule is removed from `global.md` and a new `revoke` audit line is appended; use the id shown in the panel.
+
+### 10. Inspect injection
+
+```bash
+/router digest
+/router memory global
+/router memory project
+/router memory session
+```
+
+`/router digest` shows the task digest: global / project stats and unfinished task rows. `/router memory` views each memory source layer. The full four-layer memory block is assembled before every turn in the order `global → project → session → open tasks`, with a trailing `budget:` line; each task row ends with a `read: task/t1` pointer instead of the full report.
+
+### 11. Parallel tasks and worker status (optional)
+
+Dispatch two small non-conflicting tasks:
+
+```bash
+/router new append a "## License" section to README.md
+/router new add docs/usage.md describing both install commands
+```
+
+```bash
+/router status
+```
+
+Both tasks get their own ids and advance in parallel (`queued → running → done`). The Router can also call `router_workers` to view `runId`, state, session path and the last report. When several workers touch the same repo, use `worktree: true`.
+
+### 12. On-disk state
+
+```bash
+ls -R ~/.pi/agent/router
+ls -la .pi/
+```
+
+You should see `tasks.json`, `events.jsonl`, `global.md`, `candidates.md`, `audit.jsonl`, `sessions/<id>.json`, etc. `tasks.json` holds current task values and report chains; `audit.jsonl` holds only human decisions; `events.jsonl` holds short state-transition lines. On Windows, replace `~` with `%USERPROFILE%`.
+
+![State directory](docs/images/state-dir.png)
+*The `~/.pi/agent/router` directory: all state is stored as readable text.*
 
 ## Requirements
 
